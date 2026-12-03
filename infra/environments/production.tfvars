@@ -1,0 +1,12 @@
+environment                    = "production"
+single_nat_gateway             = false
+database_instance_class        = "db.t4g.small"
+database_multi_az              = true
+database_backup_retention_days = 35
+orders_api_cpu                 = "1024"
+orders_api_memory              = "2048"
+notify_svc_cpu                 = "512"
+notify_svc_memory              = "1024"
+orders_api_desired_count       = 2
+notify_svc_desired_count       = 2
+ecs_log_retention_days         = 90

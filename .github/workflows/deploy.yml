@@ -1,0 +1,191 @@
+name: Build and Deploy
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devops-assignment-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-west-2
+  AWS_ACCOUNT_ID: "200268988035"
+  ORDERS_ECR_REPOSITORY: devops-assignment-orders-api
+  NOTIFY_ECR_REPOSITORY: devops-assignment-notify-svc
+  TF_VERSION: "1.17.2"
+
+jobs:
+  test-and-publish:
+    name: Test, Build and Push Immutable Images
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: apps/orders-api/requirements.txt
+      - name: Test Orders API
+        working-directory: apps/orders-api
+        env:
+          DJANGO_SECRET_KEY: ci-test-secret-key
+          DJANGO_DEBUG: "1"
+          DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,testserver
+          DJANGO_TEST_SQLITE: "1"
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install ruff==0.14.10
+          ruff check .
+          ruff format --check .
+          python manage.py test
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/notify-svc/package-lock.json
+      - name: Test Notify service
+        working-directory: apps/notify-svc
+        run: npm ci && npm run lint && npm test
+
+      - name: Set immutable image tag
+        id: meta
+        run: echo "image_tag=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.STAGING_AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push Orders API
+        uses: docker/build-push-action@v6
+        with:
+          context: ./apps/orders-api
+          push: true
+          tags: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.ORDERS_ECR_REPOSITORY }}:${{ steps.meta.outputs.image_tag }}
+
+      - name: Build and push Notify service
+        uses: docker/build-push-action@v6
+        with:
+          context: ./apps/notify-svc
+          push: true
+          tags: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.NOTIFY_ECR_REPOSITORY }}:${{ steps.meta.outputs.image_tag }}
+
+  deploy-staging:
+    name: Deploy and Smoke Test Staging
+    needs: test-and-publish
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.STAGING_AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Initialize staging state
+        run: terraform -chdir=infra init -input=false -backend-config=environments/staging.backend.hcl
+      - name: Apply staging application version
+        env:
+          ALLOWED_HOSTS: ${{ vars.STAGING_ALLOWED_HOSTS }}
+          CERTIFICATE_ARN: ${{ vars.STAGING_ACM_CERTIFICATE_ARN }}
+          ALARM_EMAIL: ${{ vars.ALARM_EMAIL }}
+        run: |
+          EXTRA_VARS=()
+          if [[ -n "$CERTIFICATE_ARN" ]]; then EXTRA_VARS+=("-var=acm_certificate_arn=$CERTIFICATE_ARN"); fi
+          if [[ -n "$ALARM_EMAIL" ]]; then EXTRA_VARS+=("-var=alarm_email=$ALARM_EMAIL"); fi
+          terraform -chdir=infra apply -input=false -auto-approve \
+            -var-file=environments/staging.tfvars \
+            -var="orders_api_image=${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ORDERS_ECR_REPOSITORY}:${{ needs.test-and-publish.outputs.image_tag }}" \
+            -var="notify_svc_image=${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${NOTIFY_ECR_REPOSITORY}:${{ needs.test-and-publish.outputs.image_tag }}" \
+            -var="django_allowed_hosts=$ALLOWED_HOSTS" \
+            "${EXTRA_VARS[@]}"
+      - name: Apply Django database migrations
+        run: ./scripts/run-ecs-migrations.sh staging
+      - name: Wait for ECS services to stabilize
+        run: |
+          CLUSTER=$(terraform -chdir=infra output -raw ecs_cluster_name)
+          ORDERS=$(terraform -chdir=infra output -raw orders_api_service_name)
+          NOTIFY=$(terraform -chdir=infra output -raw notify_svc_service_name)
+          aws ecs wait services-stable --cluster "$CLUSTER" --services "$ORDERS" "$NOTIFY"
+      - name: Smoke test staging endpoints
+        env:
+          BASE_URL: ${{ vars.STAGING_BASE_URL }}
+        run: |
+          test -n "$BASE_URL"
+          curl --fail --retry 12 --retry-delay 10 --retry-all-errors "$BASE_URL/health"
+          curl --fail --retry 12 --retry-delay 10 --retry-all-errors "$BASE_URL/orders"
+          curl --fail --retry 12 --retry-delay 10 --retry-all-errors "$BASE_URL/notify"
+
+  deploy-production:
+    name: Promote Same Images to Production
+    needs: [test-and-publish, deploy-staging]
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.PRODUCTION_AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Initialize production state
+        run: terraform -chdir=infra init -input=false -backend-config=environments/production.backend.hcl
+      - name: Apply the exact staging-tested image versions
+        env:
+          ALLOWED_HOSTS: ${{ vars.PRODUCTION_ALLOWED_HOSTS }}
+          CERTIFICATE_ARN: ${{ vars.PRODUCTION_ACM_CERTIFICATE_ARN }}
+          ALARM_EMAIL: ${{ vars.ALARM_EMAIL }}
+        run: |
+          EXTRA_VARS=()
+          if [[ -n "$CERTIFICATE_ARN" ]]; then EXTRA_VARS+=("-var=acm_certificate_arn=$CERTIFICATE_ARN"); fi
+          if [[ -n "$ALARM_EMAIL" ]]; then EXTRA_VARS+=("-var=alarm_email=$ALARM_EMAIL"); fi
+          terraform -chdir=infra apply -input=false -auto-approve \
+            -var-file=environments/production.tfvars \
+            -var="orders_api_image=${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ORDERS_ECR_REPOSITORY}:${{ needs.test-and-publish.outputs.image_tag }}" \
+            -var="notify_svc_image=${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${NOTIFY_ECR_REPOSITORY}:${{ needs.test-and-publish.outputs.image_tag }}" \
+            -var="django_allowed_hosts=$ALLOWED_HOSTS" \
+            "${EXTRA_VARS[@]}"
+      - name: Apply Django database migrations
+        run: ./scripts/run-ecs-migrations.sh production
+      - name: Wait for production ECS services to stabilize
+        run: |
+          CLUSTER=$(terraform -chdir=infra output -raw ecs_cluster_name)
+          ORDERS=$(terraform -chdir=infra output -raw orders_api_service_name)
+          NOTIFY=$(terraform -chdir=infra output -raw notify_svc_service_name)
+          aws ecs wait services-stable --cluster "$CLUSTER" --services "$ORDERS" "$NOTIFY"
+      - name: Smoke test production
+        env:
+          BASE_URL: ${{ vars.PRODUCTION_BASE_URL }}
+        run: |
+          test -n "$BASE_URL"
+          curl --fail --retry 12 --retry-delay 10 --retry-all-errors "$BASE_URL/health"
+          curl --fail --retry 12 --retry-delay 10 --retry-all-errors "$BASE_URL/orders"
+          curl --fail --retry 12 --retry-delay 10 --retry-all-errors "$BASE_URL/notify"

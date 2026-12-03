@@ -1,0 +1,12 @@
+environment                    = "staging"
+single_nat_gateway             = true
+database_instance_class        = "db.t4g.micro"
+database_multi_az              = false
+database_backup_retention_days = 7
+orders_api_cpu                 = "512"
+orders_api_memory              = "1024"
+notify_svc_cpu                 = "256"
+notify_svc_memory              = "512"
+orders_api_desired_count       = 1
+notify_svc_desired_count       = 1
+ecs_log_retention_days         = 14

@@ -1,0 +1,135 @@
+name: Pull Request Validation
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  node-validation:
+    name: Notify Service - Lint, Test and Build
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: apps/notify-svc
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/notify-svc/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build Docker image
+        run: docker build -t notify-svc:pr-${{ github.event.pull_request.number }} .
+
+  python-validation:
+    name: Orders API - Lint, Test and Build
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: apps/orders-api
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: apps/orders-api/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install ruff==0.14.10
+
+      - name: Run Ruff lint
+        run: python -m ruff check .
+
+      - name: Check Python formatting
+        run: python -m ruff format --check .
+
+      - name: Run Django tests
+        env:
+          DJANGO_SECRET_KEY: ci-test-secret-key
+          DJANGO_DEBUG: "1"
+          DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,testserver
+          DJANGO_TEST_SQLITE: "1"
+        run: python manage.py test
+
+      - name: Build Docker image
+        run: docker build -t orders-api:pr-${{ github.event.pull_request.number }} .
+
+  terraform-validation:
+    name: Terraform Formatting and Validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.2"
+
+      - name: Check Terraform formatting
+        run: terraform -chdir=infra fmt -check -recursive
+
+      - name: Initialize main infrastructure
+        run: terraform -chdir=infra init -backend=false -input=false
+
+      - name: Validate main infrastructure
+        run: terraform -chdir=infra validate
+
+      - name: Initialize shared infrastructure
+        run: terraform -chdir=infra/shared init -backend=false -input=false
+
+      - name: Validate shared infrastructure
+        run: terraform -chdir=infra/shared validate
+  terraform-plan-staging:
+    name: Terraform Plan (Staging)
+    runs-on: ubuntu-latest
+    if: ${{ vars.TF_PLAN_ROLE_ARN != '' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.2"
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.TF_PLAN_ROLE_ARN }}
+          aws-region: us-west-2
+      - name: Initialize staging backend
+        run: terraform -chdir=infra init -input=false -backend-config=environments/staging.backend.hcl
+      - name: Plan staging (no apply)
+        run: |
+          terraform -chdir=infra plan -input=false -no-color \
+            -var-file=environments/staging.tfvars \
+            -var="orders_api_image=200268988035.dkr.ecr.us-west-2.amazonaws.com/devops-assignment-orders-api:pr-plan" \
+            -var="notify_svc_image=200268988035.dkr.ecr.us-west-2.amazonaws.com/devops-assignment-notify-svc:pr-plan" \
+            -var="django_allowed_hosts=localhost"
